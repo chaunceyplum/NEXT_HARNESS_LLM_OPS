@@ -9,6 +9,9 @@ name: LLM-Ops
 #   MCP_API_KEY         - optional, if the MCP API Gateway stage enforces auth
 #   ANTHROPIC_API_KEY   - drives the in-process remediation engine (remediate only)
 #   GH_PAT              - PAT with push + pull-request rights on the target repo
+#                         (fine-grained: Contents + Pull requests read/write on
+#                         TARGET_REPO; classic: `repo` scope). Remediation is
+#                         skipped (schedule) or fails fast (dispatch) without it.
 # Optional repository variables (Settings -> Variables):
 #   TARGET_REPO         - owner/name of the repo to fix (default: chaunceyplum/NEXT_HARNESS)
 #   TARGET_BASE_BRANCH  - base branch for PRs (default: main)
@@ -64,13 +67,47 @@ jobs:
           fi
           npm run report >> "$GITHUB_STEP_SUMMARY"
 
-  remediate:
-    name: Remediate + PR
+  # Secrets can't be referenced in a job-level `if:`, and a missing secret
+  # expands to an empty string — which surfaces as the opaque
+  # "Input required and not supplied: token" from actions/checkout. Check up
+  # front instead: a scheduled run skips remediation with a warning, a manual
+  # run fails with an explicit message naming what's missing.
+  preflight:
+    name: Check remediation secrets
     runs-on: ubuntu-latest
-    # Only on explicit dispatch with remediate=true, or on the schedule.
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.remediate)
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          missing=()
+          [ -n "$GH_PAT" ] || missing+=("GH_PAT")
+          [ -n "$ANTHROPIC_API_KEY" ] || missing+=("ANTHROPIC_API_KEY")
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          msg="Remediation needs repository secret(s): ${missing[*]} (Settings -> Secrets and variables -> Actions)."
+          echo "### Remediation skipped" >> "$GITHUB_STEP_SUMMARY"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::error::$msg"
+            exit 1
+          fi
+          echo "::warning::$msg"
+
+  remediate:
+    name: Remediate + PR
+    runs-on: ubuntu-latest
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
     steps:
       - name: Checkout ops repo
         uses: actions/checkout@v4
